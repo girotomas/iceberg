@@ -42,6 +42,7 @@ import org.apache.iceberg.variants.VariantPrimitive;
 import org.apache.iceberg.variants.VariantValue;
 import org.apache.iceberg.variants.VariantVisitor;
 import org.apache.iceberg.variants.Variants;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
@@ -53,6 +54,7 @@ import org.apache.parquet.schema.LogicalTypeAnnotation.StringLogicalTypeAnnotati
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimeLogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.UUIDLogicalTypeAnnotation;
+import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Type;
 import org.apache.parquet.schema.Types;
@@ -553,6 +555,170 @@ class ParquetVariantUtil {
     private static Type shreddedPrimitive(
         PrimitiveType.PrimitiveTypeName primitive, LogicalTypeAnnotation annotation, int length) {
       return Types.optional(primitive).as(annotation).length(length).named("typed_value");
+    }
+  }
+
+  private static final String TYPED_VALUE = "typed_value";
+  private static final String VALUE = "value";
+
+  /**
+   * A shredded variant field resolved to the physical Parquet columns that store its values.
+   *
+   * <p>When a field is shredded, its values are written to a {@code typed_value} column and its
+   * unshredded value is omitted. A field is written unshredded when its type cannot be represented
+   * by the file's shredding schema, in which case the value is written to the field's {@code value}
+   * column instead.
+   */
+  static class ShreddedField {
+    private final ColumnPath typedValueColumn;
+    private final ColumnPath valueColumn;
+
+    private ShreddedField(ColumnPath typedValueColumn, ColumnPath valueColumn) {
+      this.typedValueColumn = typedValueColumn;
+      this.valueColumn = valueColumn;
+    }
+
+    /** Returns the path of the primitive column that stores shredded values for the field. */
+    ColumnPath typedValueColumn() {
+      return typedValueColumn;
+    }
+
+    /**
+     * Returns the path of the column that stores the field's unshredded value. The {@code
+     * typed_value} statistics are only complete when this column is null.
+     */
+    ColumnPath valueColumn() {
+      return valueColumn;
+    }
+  }
+
+  /**
+   * Resolve a variant path to the Parquet column that stores its shredded values.
+   *
+   * @param fileSchema a Parquet file schema
+   * @param variantField the name of the top-level variant column in the file schema
+   * @param names the field names of the path, starting at the root of the variant value
+   * @return the resolved field, or null if the path is not shredded by this file
+   */
+  static ShreddedField shreddedField(
+      MessageType fileSchema, String variantField, List<String> names) {
+    if (names.isEmpty()) {
+      return null;
+    }
+
+    List<String> typedValuePath = Lists.newArrayList(variantField);
+    Type current = fileSchema.getType(variantField);
+
+    for (String name : names) {
+      current = shreddedGroup(current, name);
+      if (current == null) {
+        return null;
+      }
+
+      typedValuePath.add(TYPED_VALUE);
+      typedValuePath.add(name);
+    }
+
+    Type typedValue = fieldType(current, TYPED_VALUE);
+    if (typedValue == null || !typedValue.isPrimitive()) {
+      // the extracted value is not shredded as a primitive
+      return null;
+    }
+
+    List<String> valuePath = Lists.newArrayList(typedValuePath);
+    valuePath.add(VALUE);
+
+    typedValuePath.add(TYPED_VALUE);
+    return new ShreddedField(
+        ColumnPath.get(typedValuePath.toArray(new String[0])),
+        ColumnPath.get(valuePath.toArray(new String[0])));
+  }
+
+  /**
+   * Find the shredded group for a variant object field.
+   *
+   * @param container a variant group or a shredded variant field group
+   * @param name the name of an object field
+   * @return the field's group, or null if the field is not shredded in the container
+   */
+  private static Type shreddedGroup(Type container, String name) {
+    Type objectFields = fieldType(container, TYPED_VALUE);
+    if (objectFields == null || isList(objectFields)) {
+      // arrays are not supported because paths cannot address array elements
+      return null;
+    }
+
+    Type field = fieldType(objectFields, name);
+    if (field == null || fieldType(field, VALUE) == null) {
+      return null;
+    }
+
+    return field;
+  }
+
+  private static Type fieldType(Type type, String name) {
+    if (type == null || type.isPrimitive() || !type.asGroupType().containsField(name)) {
+      return null;
+    }
+
+    return type.asGroupType().getType(name);
+  }
+
+  private static boolean isList(Type type) {
+    return type.getLogicalTypeAnnotation()
+        instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation;
+  }
+
+  /**
+   * Test whether values in a shredded Parquet column can be compared with Iceberg literals of the
+   * given type. Only returns true when the Parquet column is known to store values of a compatible
+   * type, so that a type mismatch cannot produce an invalid comparison.
+   *
+   * @param type an Iceberg primitive type
+   * @param parquetType the Parquet type of a shredded column
+   * @return true if the column stores values of the type
+   */
+  static boolean canFilter(
+      org.apache.iceberg.types.Type.PrimitiveType type, PrimitiveType parquetType) {
+    PhysicalType physical = convert(parquetType);
+    if (physical == null) {
+      return false;
+    }
+
+    switch (type.typeId()) {
+      case BOOLEAN:
+        return physical == PhysicalType.BOOLEAN_TRUE || physical == PhysicalType.BOOLEAN_FALSE;
+      case INTEGER:
+        return physical == PhysicalType.INT8
+            || physical == PhysicalType.INT16
+            || physical == PhysicalType.INT32;
+      case LONG:
+        return physical == PhysicalType.INT64;
+      case FLOAT:
+        return physical == PhysicalType.FLOAT;
+      case DOUBLE:
+        return physical == PhysicalType.DOUBLE || physical == PhysicalType.FLOAT;
+      case STRING:
+        return physical == PhysicalType.STRING;
+      case BINARY:
+        return physical == PhysicalType.BINARY;
+      case UUID:
+        return physical == PhysicalType.UUID;
+      case DATE:
+        return physical == PhysicalType.DATE;
+      case TIME:
+        return physical == PhysicalType.TIME;
+      case TIMESTAMP:
+        return physical == PhysicalType.TIMESTAMPTZ || physical == PhysicalType.TIMESTAMPNTZ;
+      case TIMESTAMP_NANO:
+        return physical == PhysicalType.TIMESTAMPTZ_NANOS
+            || physical == PhysicalType.TIMESTAMPNTZ_NANOS;
+      case DECIMAL:
+        return physical == PhysicalType.DECIMAL4
+            || physical == PhysicalType.DECIMAL8
+            || physical == PhysicalType.DECIMAL16;
+      default:
+        return false;
     }
   }
 }

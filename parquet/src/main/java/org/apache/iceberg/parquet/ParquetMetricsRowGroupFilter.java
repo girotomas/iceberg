@@ -28,6 +28,7 @@ import java.util.stream.Collectors;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.expressions.Binder;
 import org.apache.iceberg.expressions.Bound;
+import org.apache.iceberg.expressions.BoundExtract;
 import org.apache.iceberg.expressions.BoundPredicate;
 import org.apache.iceberg.expressions.BoundReference;
 import org.apache.iceberg.expressions.Expression;
@@ -44,6 +45,7 @@ import org.apache.iceberg.util.BinaryUtil;
 import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
@@ -53,6 +55,7 @@ public class ParquetMetricsRowGroupFilter {
 
   private final Schema schema;
   private final Expression expr;
+  private final boolean hasExtractPredicates;
 
   public ParquetMetricsRowGroupFilter(Schema schema, Expression unbound) {
     this(schema, unbound, true);
@@ -62,6 +65,46 @@ public class ParquetMetricsRowGroupFilter {
     this.schema = schema;
     StructType struct = schema.asStruct();
     this.expr = Binder.bind(struct, Expressions.rewriteNot(unbound), caseSensitive);
+    this.hasExtractPredicates = hasExtractPredicates(expr);
+  }
+
+  private static boolean hasExtractPredicates(Expression expr) {
+    return ExpressionVisitors.visit(expr, ExtractPredicateFinder.INSTANCE);
+  }
+
+  /** Finds whether an expression contains a variant extract term. */
+  private static final class ExtractPredicateFinder extends BoundExpressionVisitor<Boolean> {
+    private static final ExtractPredicateFinder INSTANCE = new ExtractPredicateFinder();
+
+    @Override
+    public Boolean alwaysTrue() {
+      return false;
+    }
+
+    @Override
+    public Boolean alwaysFalse() {
+      return false;
+    }
+
+    @Override
+    public Boolean not(Boolean result) {
+      return result;
+    }
+
+    @Override
+    public Boolean and(Boolean leftResult, Boolean rightResult) {
+      return leftResult || rightResult;
+    }
+
+    @Override
+    public Boolean or(Boolean leftResult, Boolean rightResult) {
+      return leftResult || rightResult;
+    }
+
+    @Override
+    public <T> Boolean predicate(BoundPredicate<T> pred) {
+      return pred.term() instanceof BoundExtract;
+    }
   }
 
   /**
@@ -83,16 +126,29 @@ public class ParquetMetricsRowGroupFilter {
     private Map<Integer, Long> valueCounts = null;
     private Map<Integer, Function<Object, Object>> conversions = null;
 
+    private MessageType parquetSchema = null;
+    private Map<ColumnPath, ColumnChunkMetaData> columnsByPath = null;
+
     private boolean eval(MessageType fileSchema, BlockMetaData rowGroup) {
       if (rowGroup.getRowCount() <= 0) {
         return ROWS_CANNOT_MATCH;
       }
+
+      this.parquetSchema = fileSchema;
+      this.columnsByPath =
+          hasExtractPredicates
+              ? Maps.newHashMapWithExpectedSize(rowGroup.getColumns().size())
+              : null;
 
       int columnCount = rowGroup.getColumns().size();
       this.stats = Maps.newHashMapWithExpectedSize(columnCount);
       this.valueCounts = Maps.newHashMapWithExpectedSize(columnCount);
       this.conversions = Maps.newHashMapWithExpectedSize(columnCount);
       for (ColumnChunkMetaData col : rowGroup.getColumns()) {
+        if (columnsByPath != null) {
+          columnsByPath.put(col.getPath(), col);
+        }
+
         PrimitiveType colType = fileSchema.getType(col.getPath().toArray()).asPrimitiveType();
         if (colType.getId() != null) {
           int id = colType.getId().intValue();
@@ -134,6 +190,10 @@ public class ParquetMetricsRowGroupFilter {
     @Override
     @SuppressWarnings("unchecked")
     public <T> Boolean predicate(BoundPredicate<T> pred) {
+      if (pred.term() instanceof BoundExtract) {
+        return evalExtract(pred, (BoundExtract<T>) pred.term());
+      }
+
       if (pred.term() instanceof BoundReference) {
         int id = ((BoundReference<T>) pred.term()).fieldId();
         Types.NestedField field = schema.findField(id);
@@ -157,6 +217,234 @@ public class ParquetMetricsRowGroupFilter {
     private <T> boolean matchesNull(BoundPredicate<T> pred) {
       // The existing handlers treat a column missing from the file as null.
       return super.predicate(pred);
+    }
+
+    /**
+     * Evaluate a predicate on a variant path using the statistics of the column that stores the
+     * shredded values for the path.
+     *
+     * <p>Returns that the row group might match unless the path is shredded in this file and the
+     * statistics of the shredded column can prove that no row matches.
+     */
+    private <T> boolean evalExtract(BoundPredicate<T> pred, BoundExtract<T> extract) {
+      ShreddedColumn column = shreddedColumn(extract);
+      if (column == null) {
+        return ROWS_MIGHT_MATCH;
+      }
+
+      Boolean nullResult = evalExtractNullPredicate(pred, column);
+      if (nullResult != null) {
+        return nullResult;
+      }
+
+      Statistics<?> colStats = column.stats();
+      if (allNulls(colStats, column.valueCount())) {
+        // all extracted values are null, so value predicates cannot match
+        return ROWS_CANNOT_MATCH;
+      }
+
+      if (minMaxUndefined(colStats)) {
+        return ROWS_MIGHT_MATCH;
+      }
+
+      if (!ParquetVariantUtil.canFilter(extract.type().asPrimitiveType(), column.type())) {
+        return ROWS_MIGHT_MATCH;
+      }
+
+      if (pred.isSetPredicate()) {
+        return evalExtractSet(pred, extract, column);
+      } else if (pred.isLiteralPredicate()) {
+        return evalExtractLiteral(pred, extract, column);
+      }
+
+      return ROWS_MIGHT_MATCH;
+    }
+
+    /**
+     * Resolve the statistics of the column that stores shredded values for a variant path.
+     *
+     * @return the column, or null if the path is not shredded or its statistics are not complete
+     */
+    private ShreddedColumn shreddedColumn(BoundExtract<?> extract) {
+      Types.NestedField variantColumn = schema.findField(extract.ref().fieldId());
+      if (variantColumn == null || !variantColumn.type().isVariantType()) {
+        return null;
+      }
+
+      String parquetField = parquetName(extract.ref().fieldId());
+      if (parquetField == null) {
+        return null;
+      }
+
+      ParquetVariantUtil.ShreddedField field =
+          ParquetVariantUtil.shreddedField(parquetSchema, parquetField, extract.names());
+      if (field == null) {
+        return null;
+      }
+
+      // if some rows have an unshredded value for the field, the typed_value stats are incomplete
+      if (!isAllNull(field.valueColumn())) {
+        return null;
+      }
+
+      ColumnChunkMetaData column = columnsByPath.get(field.typedValueColumn());
+      if (column == null) {
+        return null;
+      }
+
+      Statistics<?> colStats = column.getStatistics();
+      if (colStats == null || colStats.isEmpty()) {
+        return null;
+      }
+
+      PrimitiveType type =
+          parquetSchema.getType(field.typedValueColumn().toArray()).asPrimitiveType();
+      return new ShreddedColumn(colStats, column.getValueCount(), type, extract.type());
+    }
+
+    /**
+     * Evaluate a null predicate on a shredded column.
+     *
+     * @return the result, or null if the predicate is not a null predicate
+     */
+    private <T> Boolean evalExtractNullPredicate(BoundPredicate<T> pred, ShreddedColumn column) {
+      switch (pred.op()) {
+        case IS_NULL:
+          // if no shredded value is null, the extracted value is never null
+          return (column.stats().isNumNullsSet() && (column.stats().getNumNulls() == 0))
+              ? ROWS_CANNOT_MATCH
+              : ROWS_MIGHT_MATCH;
+        case NOT_NULL:
+          return allNulls(column.stats(), column.valueCount())
+              ? ROWS_CANNOT_MATCH
+              : ROWS_MIGHT_MATCH;
+        default:
+          return null;
+      }
+    }
+
+    private boolean isAllNull(ColumnPath path) {
+      ColumnChunkMetaData column = columnsByPath.get(path);
+      if (column == null) {
+        // the column is not in the file, so no row stores an unshredded value
+        return true;
+      }
+
+      Statistics<?> colStats = column.getStatistics();
+      return colStats != null
+          && colStats.isNumNullsSet()
+          && (colStats.getNumNulls() == column.getValueCount());
+    }
+
+    private String parquetName(int fieldId) {
+      for (org.apache.parquet.schema.Type field : parquetSchema.getFields()) {
+        if (field.getId() != null && field.getId().intValue() == fieldId) {
+          return field.getName();
+        }
+      }
+
+      Types.NestedField field = schema.findField(fieldId);
+      return field != null ? field.name() : null;
+    }
+
+    private <T> boolean evalExtractLiteral(
+        BoundPredicate<T> pred, BoundExtract<T> extract, ShreddedColumn column) {
+      Comparator<T> comparator = extract.comparator();
+      Literal<T> lit = pred.asLiteralPredicate().literal();
+
+      T lower = lowerBound(column);
+      T upper = upperBound(column);
+
+      switch (pred.op()) {
+        case LT:
+          return comparator.compare(lower, lit.value()) >= 0 ? ROWS_CANNOT_MATCH : ROWS_MIGHT_MATCH;
+        case LT_EQ:
+          return comparator.compare(lower, lit.value()) > 0 ? ROWS_CANNOT_MATCH : ROWS_MIGHT_MATCH;
+        case GT:
+          return comparator.compare(upper, lit.value()) <= 0 ? ROWS_CANNOT_MATCH : ROWS_MIGHT_MATCH;
+        case GT_EQ:
+          return comparator.compare(upper, lit.value()) < 0 ? ROWS_CANNOT_MATCH : ROWS_MIGHT_MATCH;
+        case EQ:
+          return ((comparator.compare(lower, lit.value()) > 0)
+                  || (comparator.compare(upper, lit.value()) < 0))
+              ? ROWS_CANNOT_MATCH
+              : ROWS_MIGHT_MATCH;
+        default:
+          // NOT_EQ cannot be answered with bounds because they are not necessarily values
+          return ROWS_MIGHT_MATCH;
+      }
+    }
+
+    private <T> boolean evalExtractSet(
+        BoundPredicate<T> pred, BoundExtract<T> extract, ShreddedColumn column) {
+      if (pred.op() != Expression.Operation.IN) {
+        // NOT_IN cannot be answered with bounds because they are not necessarily values
+        return ROWS_MIGHT_MATCH;
+      }
+
+      Set<T> literals = pred.asSetPredicate().literalSet();
+      if (literals.size() > IN_PREDICATE_LIMIT) {
+        // skip evaluating the predicate if the number of values is too big
+        return ROWS_MIGHT_MATCH;
+      }
+
+      Comparator<T> comparator = extract.comparator();
+      T lower = lowerBound(column);
+      T upper = upperBound(column);
+
+      boolean mightMatch =
+          literals.stream()
+              .anyMatch(
+                  value ->
+                      comparator.compare(lower, value) <= 0
+                          && comparator.compare(upper, value) >= 0);
+
+      return mightMatch ? ROWS_MIGHT_MATCH : ROWS_CANNOT_MATCH;
+    }
+
+    @SuppressWarnings("unchecked")
+    private <T> T lowerBound(ShreddedColumn column) {
+      return (T) converter(column).apply(column.stats().genericGetMin());
+    }
+
+    @SuppressWarnings("unchecked")
+    private <T> T upperBound(ShreddedColumn column) {
+      return (T) converter(column).apply(column.stats().genericGetMax());
+    }
+
+    private Function<Object, Object> converter(ShreddedColumn column) {
+      return ParquetConversions.converterFromParquet(column.type(), column.extractType());
+    }
+
+    private static class ShreddedColumn {
+      private final Statistics<?> stats;
+      private final long valueCount;
+      private final PrimitiveType type;
+      private final Type extractType;
+
+      private ShreddedColumn(
+          Statistics<?> stats, long valueCount, PrimitiveType type, Type extractType) {
+        this.stats = stats;
+        this.valueCount = valueCount;
+        this.type = type;
+        this.extractType = extractType;
+      }
+
+      private Statistics<?> stats() {
+        return stats;
+      }
+
+      private long valueCount() {
+        return valueCount;
+      }
+
+      private PrimitiveType type() {
+        return type;
+      }
+
+      private Type extractType() {
+        return extractType;
+      }
     }
 
     @Override

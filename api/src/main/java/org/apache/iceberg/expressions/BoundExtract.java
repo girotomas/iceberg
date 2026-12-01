@@ -18,17 +18,21 @@
  */
 package org.apache.iceberg.expressions;
 
+import java.util.List;
 import org.apache.iceberg.StructLike;
+import org.apache.iceberg.relocated.com.google.common.collect.ImmutableList;
 import org.apache.iceberg.types.Type;
 
 public class BoundExtract<T> implements BoundTerm<T> {
   private final BoundReference<?> ref;
+  private final List<String> names;
   private final String path;
   private final Type type;
 
   BoundExtract(BoundReference<?> ref, String path, Type type) {
     this.ref = ref;
-    this.path = PathUtil.toNormalizedPath(PathUtil.parse(path));
+    this.names = ImmutableList.copyOf(PathUtil.parse(path));
+    this.path = PathUtil.toNormalizedPath(names);
     this.type = type;
   }
 
@@ -39,6 +43,11 @@ public class BoundExtract<T> implements BoundTerm<T> {
 
   public String path() {
     return path;
+  }
+
+  /** Returns the field names of the extracted path, starting at the root of the variant value. */
+  public List<String> names() {
+    return names;
   }
 
   @Override
