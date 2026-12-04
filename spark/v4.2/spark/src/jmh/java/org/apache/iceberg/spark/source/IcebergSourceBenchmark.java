@@ -94,6 +94,11 @@ public abstract class IcebergSourceBenchmark {
     }
   }
 
+  /** Spark master URL; override to change the parallelism, e.g. {@code local[1]}. */
+  protected String sparkMaster() {
+    return "local";
+  }
+
   protected void setupSpark(boolean enableDictionaryEncoding) {
     SparkSession.Builder builder = SparkSession.builder().config(TestBase.DISABLE_UI);
     if (!enableDictionaryEncoding) {
@@ -102,10 +107,10 @@ public abstract class IcebergSourceBenchmark {
           .config("parquet.enable.dictionary", false)
           .config(TableProperties.PARQUET_DICT_SIZE_BYTES, "1");
     }
-    builder.master("local");
+    // spark.hadoop.* entries are applied to the Hadoop configuration that Spark uses
+    hadoopConf.forEach(entry -> builder.config("spark.hadoop." + entry.getKey(), entry.getValue()));
+    builder.master(sparkMaster());
     spark = builder.getOrCreate();
-    Configuration sparkHadoopConf = spark.sessionState().newHadoopConf();
-    hadoopConf.forEach(entry -> sparkHadoopConf.set(entry.getKey(), entry.getValue()));
   }
 
   protected void setupSpark() {
